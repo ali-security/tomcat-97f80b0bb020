@@ -16,6 +16,7 @@
  */
 package org.apache.tomcat.util.net.openssl;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -46,6 +47,7 @@ import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
 import org.apache.tomcat.jni.SSLContext;
 import org.apache.tomcat.util.net.SSLHostConfig;
+import org.apache.tomcat.util.net.SSLHostConfigCertificate;
 import org.apache.tomcat.util.net.TesterSupport;
 
 @RunWith(Parameterized.class)
@@ -202,5 +204,55 @@ public class TestOpenSSLConf extends TomcatBaseTest {
             Assert.assertTrue("Protocol " + protocol + " is not enabled",
                     enabledProtocols.contains(protocol));
         }
+    }
+
+    @Test
+    public void testOpenSSLConfCmdOcsp() throws Exception {
+        // The OCSP configuration commands are only implemented by the FFM based implementation
+        Assume.assumeTrue("org.apache.tomcat.util.net.openssl.panama.OpenSSLImplementation".equals(sslImplementationName));
+        initOpenSSL();
+        SSLHostConfig sslHostConfig = initOpenSSLConfCmd("OCSP_TIMEOUT", "5000", "OCSP_VERIFY_FLAGS", "16");
+
+        Class<?> contextClass = Class.forName("org.apache.tomcat.util.net.openssl.panama.OpenSSLContext");
+        Field contextOcspTimeout = contextClass.getDeclaredField("ocspTimeout");
+        contextOcspTimeout.setAccessible(true);
+        Field contextOcspVerifyFlags = contextClass.getDeclaredField("ocspVerifyFlags");
+        contextOcspVerifyFlags.setAccessible(true);
+        Class<?> engineClass = Class.forName("org.apache.tomcat.util.net.openssl.panama.OpenSSLEngine");
+        Field engineState = engineClass.getDeclaredField("state");
+        engineState.setAccessible(true);
+
+        int checked = 0;
+        for (SSLHostConfigCertificate certificate : sslHostConfig.getCertificates()) {
+            Object sslContext = certificate.getSslContext();
+            Assert.assertTrue("Wrong SSL context type", contextClass.isInstance(sslContext));
+            Assert.assertEquals(5000, contextOcspTimeout.getInt(sslContext));
+            Assert.assertEquals(16, contextOcspVerifyFlags.getInt(sslContext));
+            // The settings must reach the engine that performs the OCSP checks
+            Object engine = contextClass.getMethod("createSSLEngine").invoke(sslContext);
+            Object state = engineState.get(engine);
+            Field stateOcspTimeout = state.getClass().getDeclaredField("ocspTimeout");
+            stateOcspTimeout.setAccessible(true);
+            Field stateOcspVerifyFlags = state.getClass().getDeclaredField("ocspVerifyFlags");
+            stateOcspVerifyFlags.setAccessible(true);
+            Assert.assertEquals(5000, stateOcspTimeout.getInt(state));
+            Assert.assertEquals(16, stateOcspVerifyFlags.getInt(state));
+            checked++;
+        }
+        Assert.assertTrue("No SSL context found", checked > 0);
+
+        // An OCSP response that fails the nonce, signature or validity checks must fail certificate verification
+        Class<?> opensslClass = Class.forName("org.apache.tomcat.util.openssl.openssl_h");
+        Method isOCSPResponseVerificationError =
+                engineClass.getDeclaredMethod("isOCSPResponseVerificationError", Integer.TYPE);
+        isOCSPResponseVerificationError.setAccessible(true);
+        for (String error : new String[] { "X509_V_ERR_OCSP_RESP_INVALID", "X509_V_ERR_OCSP_SIGNATURE_FAILURE",
+                "X509_V_ERR_OCSP_NOT_YET_VALID", "X509_V_ERR_OCSP_HAS_EXPIRED" }) {
+            Object errnum = opensslClass.getMethod(error).invoke(null);
+            Assert.assertTrue(error, ((Boolean) isOCSPResponseVerificationError.invoke(null, errnum)).booleanValue());
+        }
+        // No response from the OCSP responder retains the existing behaviour
+        Object noResponse = opensslClass.getMethod("X509_V_ERR_APPLICATION_VERIFICATION").invoke(null);
+        Assert.assertFalse(((Boolean) isOCSPResponseVerificationError.invoke(null, noResponse)).booleanValue());
     }
 }
